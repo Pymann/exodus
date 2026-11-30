@@ -68,6 +68,63 @@ def main() -> None:
         ),
     )
 
+    build_parser.add_argument(
+        "--strip",
+        action="store_true",
+        help=(
+            "Remove the debug information from the executable or shared"
+            " library (strip --strip-debug); symbols stay"
+        ),
+    )
+    build_parser.add_argument(
+        "--oci",
+        action="append",
+        metavar="TARGET",
+        help=(
+            "Also put the artifact into an OCI image (layers: deps, artifact)"
+            " at TARGET: oci:<dir>[:<tag>] or https://<registry>/<repo>[:<tag>]."
+            " Repeatable. Only missing blobs are uploaded. Token:"
+            " EXODUS_OCI_TOKEN, CA file: EXODUS_OCI_CA"
+        ),
+    )
+    build_parser.add_argument(
+        "--oci-arch",
+        default="amd64",
+        metavar="ARCH",
+        help="architecture in the image config (default: amd64)",
+    )
+
+    # Command: oci
+    oci_parser = subparsers.add_parser(
+        "oci", help="Push directories as OCI image layers"
+    )
+    oci_sub = oci_parser.add_subparsers(dest="oci_command")
+    oci_push = oci_sub.add_parser(
+        "push",
+        help=(
+            "Push directories as layers of one image; blobs the target"
+            " already has are not uploaded again"
+        ),
+    )
+    oci_push.add_argument(
+        "target",
+        nargs="+",
+        help="oci:<dir>[:<tag>] or https://<registry>/<repo>[:<tag>]",
+    )
+    oci_push.add_argument(
+        "--layer",
+        action="append",
+        metavar="[NAME=]DIR",
+        help="a directory as one layer, lowest first (repeatable)",
+    )
+    oci_push.add_argument(
+        "--annotation",
+        action="append",
+        metavar="KEY=VALUE",
+        help="manifest annotation (repeatable)",
+    )
+    oci_push.add_argument("--arch", default="amd64")
+
     # Command: clean
     clean_parser = subparsers.add_parser("clean", help="Clean build artifacts")
     clean_parser.add_argument(
@@ -688,6 +745,10 @@ def main() -> None:
 
         tool = BuildTool(args)
         sys.exit(tool.run())
+    elif args.command == "oci":
+        from exodus.tools.oci import OciTool
+
+        sys.exit(OciTool(args).run())
     elif args.command == "clean":
         # from ..tools.clean import CleanTool
 

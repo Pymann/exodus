@@ -61,6 +61,10 @@ exodus build
 - linking executables and libraries
 - custom compiler support
 - optional dependency, extraction, package, and SBOM tooling
+- `exodus build --strip` drops debug information from the artifact, and
+  `exodus build --oci <target>` pushes it as OCI layers (`deps` + artifact) so
+  that unchanged libraries are never uploaded twice. See
+  [doc/oci.md](doc/oci.md)
 
 ## Development
 
