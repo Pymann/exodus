@@ -10,6 +10,9 @@ import os.path
 import re
 import shutil
 import subprocess
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -17,6 +20,12 @@ from exodus.core.logger import get_logger
 from exodus.models.packages import AptPkg, GitPkg
 from exodus.models.project import Project
 from exodus.tools.pkg.conan_backend import ConanBackend
+
+# Launchpad keeps a permanent copy of every published .deb, including point
+# releases Ubuntu has dropped from the mirror index.  `apt-get download` only
+# finds what is still in the index, so a pinned (older) version can stop
+# resolving; we fall back to this permanent archive, then verify the sha256.
+LAUNCHPAD_FILES = "https://launchpad.net/ubuntu/+archive/primary/+files/"
 
 # Matches directory names that end with an optional dash and a version number,
 # e.g. "llvm-18", "clang-18", "llvm-c-18".  These are versioned include
@@ -257,8 +266,43 @@ class PackageManager:
                 return parts[1]
         return None
 
+    def _download_from_launchpad(
+        self, *, name: str, arch: str, version: str, download_dir: Path
+    ) -> bool:
+        """Fetch a pinned .deb from Launchpad's permanent +files archive.
+
+        Used when `apt-get download` cannot find the pinned version because
+        Ubuntu has dropped it from the mirror index.  The epoch (`N:` prefix)
+        is not part of the filename; the arch is tried first, then `all` for
+        architecture-independent packages.  Returns True once a .deb lands in
+        download_dir.
+        """
+        bare = version.split(":", 1)[1] if ":" in version else version
+        for a in dict.fromkeys([arch, "all"]):
+            url = f"{LAUNCHPAD_FILES}{name}_{bare}_{a}.deb"
+            for attempt in range(3):
+                try:
+                    with urllib.request.urlopen(url, timeout=120) as resp:
+                        data = resp.read()
+                    (download_dir / f"{name}_{bare}_{a}.deb").write_bytes(data)
+                    self.logger.info("Fetched %s from Launchpad", url)
+                    return True
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 404:
+                        break  # not this arch; try the next one
+                    time.sleep(2 + attempt * 3)
+                except OSError:
+                    time.sleep(2 + attempt * 3)
+        return False
+
     def _download_extract_to_cache(
-        self, *, name: str, arch: str, version: str, force: bool
+        self,
+        *,
+        name: str,
+        arch: str,
+        version: str,
+        force: bool,
+        expected_digest: Optional[str] = None,
     ) -> Tuple[int, Optional[str], Optional[Path]]:
         cache_dir = self._pkg_cache_dir_values(name, arch, version)
         download_dir = cache_dir / "_download"
@@ -269,16 +313,27 @@ class PackageManager:
             debs = sorted(download_dir.glob("*.deb"))
             if payload_dir.exists() and debs:
                 digest = self._sha256_file(debs[0])
-                self.logger.info(
-                    "Using existing cache for %s -> %s", target, cache_dir
+                if expected_digest and digest != expected_digest:
+                    self.logger.warning(
+                        "Cached %s has sha256 %s, not the pinned %s; "
+                        "refetching.",
+                        target,
+                        digest,
+                        expected_digest,
+                    )
+                    shutil.rmtree(cache_dir)
+                else:
+                    self.logger.info(
+                        "Using existing cache for %s -> %s", target, cache_dir
+                    )
+                    return 0, digest, cache_dir
+            else:
+                self.logger.warning(
+                    "Incomplete cache for %s at %s, reinstalling.",
+                    target,
+                    cache_dir,
                 )
-                return 0, digest, cache_dir
-            self.logger.warning(
-                "Incomplete cache for %s at %s, reinstalling.",
-                target,
-                cache_dir,
-            )
-            shutil.rmtree(cache_dir)
+                shutil.rmtree(cache_dir)
         elif cache_dir.exists() and force:
             self.logger.info(
                 "Force reinstall requested, removing %s", cache_dir
@@ -293,18 +348,45 @@ class PackageManager:
             text=True,
             check=False,
         )
-        if proc.returncode != 0:
-            self.logger.error("apt-get download failed for %s", target)
-            if proc.stderr.strip():
-                self.logger.error(proc.stderr.strip())
-            return 1, None, None
-
         debs = sorted(download_dir.glob("*.deb"))
-        if not debs:
-            self.logger.error("No .deb downloaded for %s", target)
-            return 1, None, None
+        if proc.returncode != 0 or not debs:
+            # The pinned version may have been dropped from the mirror index;
+            # fall back to Launchpad's permanent archive.
+            if proc.returncode != 0 and proc.stderr.strip():
+                self.logger.info(
+                    "apt-get download failed for %s; trying Launchpad: %s",
+                    target,
+                    proc.stderr.strip().splitlines()[-1],
+                )
+            if not self._download_from_launchpad(
+                name=name,
+                arch=arch,
+                version=version,
+                download_dir=download_dir,
+            ):
+                self.logger.error(
+                    "%s: not in the mirror index and not on Launchpad", target
+                )
+                shutil.rmtree(cache_dir, ignore_errors=True)
+                return 1, None, None
+            debs = sorted(download_dir.glob("*.deb"))
+            if not debs:
+                self.logger.error("No .deb downloaded for %s", target)
+                shutil.rmtree(cache_dir, ignore_errors=True)
+                return 1, None, None
 
         deb_path = debs[0]
+        digest = self._sha256_file(deb_path)
+        if expected_digest and digest != expected_digest:
+            self.logger.error(
+                "%s: sha256 %s does not match the pinned %s",
+                target,
+                digest,
+                expected_digest,
+            )
+            shutil.rmtree(cache_dir, ignore_errors=True)
+            return 1, None, None
+
         payload_dir.mkdir(parents=True, exist_ok=True)
         proc_extract = subprocess.run(
             ["dpkg-deb", "-x", str(deb_path), str(payload_dir)],
@@ -320,7 +402,6 @@ class PackageManager:
                 self.logger.error(proc_extract.stderr.strip())
             return 1, None, None
 
-        digest = self._sha256_file(deb_path)
         self.logger.info("Installed %s -> %s", target, cache_dir)
         return 0, digest, cache_dir
 
@@ -490,6 +571,7 @@ class PackageManager:
             arch=pkg.arch,
             version=pkg.version,
             force=force,
+            expected_digest=pkg.digest or None,
         )
         if rc != 0 or cache_dir is None:
             return 1
